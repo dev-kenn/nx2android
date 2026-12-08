@@ -7,7 +7,7 @@ import hashlib, importlib.util, json, os, re, shlex, shutil, sys, time, tracebac
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from porter import config, datapack, dumps, fpslocker, install, paths, profiles, product_cache, romfs_pack, toolchain
+from porter import config, datapack, dumps, fpslocker, install, mods, paths, profiles, product_cache, romfs_pack, toolchain
 from porter.adb import NO_ADB, Adb, AdbError
 from porter.paths import DM, NXNATIVE
 from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, trinity, uepak
@@ -64,8 +64,11 @@ class Options:
     experimental: bool = False         # a game not ported to Android yet: a provisional profile from upstream's survey (or a copy of its iOS profile), status experimental
     package: str = ''                  # the app's package instead of the profile's (a test install beside another build of the game)
     fps60: bool = False                # 60 fps: the profile's own frame-rate cap, else the build's FPSLocker-Warehouse config (porter/fpslocker.py)
+    mods: list = None                  # the player's mods (--mod, once each): code patches and RomFS files (porter/mods.py)
+    aspect: str = ''                   # the picture's aspect, W:H, when a mod makes the game draw a wider scene into its 16:9 frame (DM_PRESENT_ASPECT)
     vulkan_driver: Path = None         # an arm64 Vulkan driver (Mesa's Turnip) packed in the APK and used instead of the system's (DM_VK_DRIVER, dm/android/gfx_vk_core.c)
     shared_font: Path = None           # a TrueType font packed as the system's shared fonts, instead of the device's Roboto (DM_SHARED_FONT, dm/host/hle_sdk16.c)
+    pipelines: Path = None             # a starter list of pipelines (devtools/pipeline_seed.py: other devices' vk_pipelines.bin merged), packed as vk_pipelines.seed.bin
     firmware: Path = None              # the player's system content files (.nca), for the profile's sysdata titles (extract_sysdata; DM_SYSDATA, dm/host/hle_fs.c)
     mt_replay: bool = False            # multithread replay: DM_VK_MT_REPLAY=1 in env.txt (dm/android/gfx_vk_dq.c), after the profile's env rows
     touch: bool = False                # a game played by touch: the on-screen gamepad starts hidden (TOUCH_SETTINGS), so it takes none of the game's touches
@@ -73,6 +76,7 @@ class Options:
     native_keyboard: bool = False      # optional Unicode Android IME (requires SDK/JDK)
     external_display: bool = False     # compile the optional external-screen activity with the Android SDK
     vercode_offset: int = 0            # added to the APK's versionCode: a rebuild of the same game version installs over a build with a higher one (version_code)
+    stack_headroom: int = None         # GB more stack region (stack_headroom): a game that makes many threads with big stacks fills the 256 MB one
     alias_headroom: int = None         # GB more alias region (alias_headroom); None: ALIAS_HEADROOM for a version the profile was not brought up on, none for one it was
     romfs_at: str = None               # with install: the folder on the device the app reads the RomFS from (porter/install.py), 'app' for its files folder; None: as the device has it
     romfs_push: bool = False           # with romfs_at: push the pack's RomFS into that folder first
@@ -99,6 +103,14 @@ class Options:
 ADRENOTOOLS_LIBS = ('libadrenotools.so', 'libhook_impl.so', 'libmain_hook.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so')
 
 
+def aspect_ratio(s):
+    """The picture's aspect of --aspect W:H (DM_PRESENT_ASPECT, read by gfx_vk_present.c present_aspect), None when s is not one: two numbers above 0, at most 8:1 either way"""
+    m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*', s or '')
+    if not m or float(m[1]) <= 0 or float(m[2]) <= 0: return None
+    r = float(m[1]) / float(m[2])
+    return r if 1 / 8 <= r <= 8 else None
+
+
 def driver_lib_name(path):
     """The name --vulkan-driver's library gets in the APK: the package manager extracts only lib*.so from lib/<abi>/, so a driver named otherwise (Mr Purple's
     Turnip T30 is vulkan.purple.so, other Turnip builds vulkan.freedreno.so) never reached the app's library folder, and adrenotools fell back to the system's driver"""
@@ -109,6 +121,21 @@ def driver_lib_name(path):
 def app_stem(g, name):   # the file name of the APK and the data pack: the profile's iOS IPA name without .ipa (NeoTheWorldEndsWithYou)
     ipa = g.get('ipa') or nsp.ipa_name(name, g.title_id)
     return ipa[:-4] if ipa.endswith('.ipa') else ipa
+
+
+# A progress line of the shader export (shader_vk.py): "progress: <step>: <done>/<total> shaders (<tail>)". The step is the name of the pass (translating, compressing),
+# the tail is what the tool has to add (the batch and the time). The porter turns it into the stage's own count, so the build shows how far the export has come
+SHADER_PROGRESS_RX = re.compile(r'^progress: (.+): (\d+)/(\d+) shaders(?: \((.*)\))?$')
+
+
+def shader_progress(line):
+    """A shader export's progress line → (step, done, total, note), or None for any other line.
+    The note carries the count (the build shows the fraction of the stage, not the numbers) and the tool's own tail"""
+    m = SHADER_PROGRESS_RX.match(line)
+    if not m: return None
+    step, done, total, tail = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
+    note = f'{done:,} of {total:,} shaders' + (f' ({tail})' if tail else '')
+    return step, done, total, note
 
 
 # --touch: the pause menu's first-launch defaults for a game played by touch. The gamepad's controls take every touch that goes down on them or near them (front_android.c ctl_at,
@@ -165,6 +192,30 @@ def alias_headroom(tsv, gb=None):
     lines.insert(min(rows['mem_alias'], rows['mem_reserve']), f'# porter: {add >> 30} GB more alias region than the tested build\'s ({alias:#x}), and the block with it, for this build\'s address regions')
     tsv.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return alias, alias + add
+
+
+STACK_HEADROOM_MAX = 8
+def stack_headroom_gb(gb):   # --stack-headroom checked: None or 0 .. STACK_HEADROOM_MAX GB
+    if gb is not None and not 0 <= gb <= STACK_HEADROOM_MAX: raise BuildError(f'--stack-headroom {gb}: give 0 to {STACK_HEADROOM_MAX} GB')
+    return gb
+
+
+def stack_headroom(tsv, gb):
+    """A profile's guest block with a bigger stack region: mem_stack and mem_reserve grow by gb GB, so the heap (the rest of the block, hle_svc.c mem_init) stays as it is. The SDK maps
+    every thread's stack at a random free address in the stack region (nn::os::detail::StackGuardManager::MapAtRandomAddress) and aborts, without a message, when it finds none:
+    Dungeon Village 2 (Kairosoft, Unity) makes 8 MB stacks and filled the default 256 MB with its 41st thread, 1.3 s in. The Android host reserves the block with MAP_NORESERVE, so it
+    costs no memory. → (old stack, new stack), or None when the profile is left as it is (gb 0 or None too)"""
+    add = (gb or 0) << 30
+    lines = tsv.read_text(encoding='utf-8').splitlines()
+    rows = {l.split('\t', 1)[0]: i for i, l in enumerate(lines) if '\t' in l and not l.startswith('#')}
+    if not add or 'mem_reserve' not in rows: return None
+    stack, reserve = (int(lines[rows['mem_stack']].split('\t')[1], 0) if 'mem_stack' in rows else 0x10000000), int(lines[rows['mem_reserve']].split('\t')[1], 0)
+    lines[rows['mem_reserve']] = f'mem_reserve\t{reserve + add:#x}'
+    if 'mem_stack' in rows: lines[rows['mem_stack']] = f'mem_stack\t{stack + add:#x}'
+    else: lines.insert(rows['mem_reserve'] + 1, f'mem_stack\t{stack + add:#x}')
+    lines.insert(rows['mem_reserve'], f'# porter: {add >> 30} GB more stack region than the default ({stack:#x}), and the block with it, for a game with many threads')
+    tsv.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return stack, stack + add
 
 
 def registered_patches():
@@ -252,15 +303,23 @@ class Port:
         if o.folder.is_file():   # one dump selected instead of a folder: the build folder goes beside it, and only it is scanned (a merged dump carries everything)
             o.dump, o.folder = o.folder, o.folder.parent
         elif not o.folder.is_dir(): raise BuildError(f'not a folder: {o.folder}')
-        version_code('v0', o.vercode_offset); alias_headroom_gb(o.alias_headroom)   # an offset or headroom out of range fails now, not after the shaders
+        version_code('v0', o.vercode_offset); alias_headroom_gb(o.alias_headroom); stack_headroom_gb(o.stack_headroom)   # an offset or headroom out of range fails now, not after the shaders
         self.driver_system = str(o.vulkan_driver) == 'system'   # --vulkan-driver system: the device's driver even when the profile asks for Turnip
         if self.driver_system: o.vulkan_driver = None
         if o.vulkan_driver:
             o.vulkan_driver = Path(o.vulkan_driver).expanduser().resolve()
             if not o.vulkan_driver.is_file() or o.vulkan_driver.suffix != '.so': raise BuildError(f'--vulkan-driver: not a .so library: {o.vulkan_driver}')
+        if o.pipelines:   # the prewarm reads it beside the device's own record (gfx_vk_exec_pipelines.inc prewarm_start): checked here, so a wrong file fails the port, not the boot
+            o.pipelines = Path(o.pipelines).expanduser().resolve()
+            head = o.pipelines.read_bytes()[:8] if o.pipelines.is_file() else b''
+            if len(head) < 8 or head[:4] not in (b'PPE1', b'PPE2', b'PPE3', b'PPE4'): raise BuildError(f'--pipelines: not a pipeline record (vk_pipelines.bin, devtools/pipeline_seed.py): {o.pipelines}')
         if o.shared_font:
             o.shared_font = Path(o.shared_font).expanduser().resolve()
             if not o.shared_font.is_file() or o.shared_font.suffix.lower() != '.ttf': raise BuildError(f'--shared-font: not a .ttf font: {o.shared_font}')
+        o.mods = [str(m) for m in o.mods or [] if str(m).strip()]
+        for m in o.mods:   # a missing mod fails now, not after the extraction (its contents are read in user_mods)
+            if not Path(m.rsplit(mods.SPLIT, 1)[0] if mods.SPLIT in m else m).expanduser().exists(): raise BuildError(f'--mod: no such file or folder: {m}')
+        if o.aspect and not aspect_ratio(o.aspect): raise BuildError(f'--aspect {o.aspect}: give the picture\'s width:height, such as 21:9')
         if fw := o.firmware or self.cfg.get('firmware'):
             o.firmware = Path(fw).expanduser().resolve()
             if not o.firmware.is_dir(): raise BuildError(f'--firmware: not a folder: {o.firmware}')
@@ -280,12 +339,13 @@ class Port:
 
         try:
             self.inputs()
-            PROG.plan(1 + len(self.versions) + bool(self.fam['dlc']) + bool(o.firmware and self.ap.sysdata) + bool(o.fps60) + 6 + bool(o.install))   # nx_extract, the versions, the DLC, the system data, 60 fps, rewrite / split / Vulkan shaders / host / APK / data, install (unpack adds its own)
+            PROG.plan(1 + len(self.versions) + bool(self.fam['dlc']) + bool(o.firmware and self.ap.sysdata) + bool(o.fps60) + bool(o.mods) + 6 + bool(o.install))   # nx_extract, the versions, the DLC, the system data, 60 fps, mods, rewrite / split / Vulkan shaders / host / APK / data, install (unpack adds its own)
             self.extract()
         finally: self.drop_unpacked()   # a failed run leaves no decompressed dumps behind either
         self.check_graphics()
         self.fps_unlock()
         self.lsfg_extract()
+        self.user_mods()
         self.rewrite()
         self.pull_captures()
         self.shaders()
@@ -427,6 +487,7 @@ class Port:
             if grown := alias_headroom(pdir / g.id / 'game.tsv', gb):
                 self.derived_mem = f'its alias region has {gb} GB of headroom over the tested build\'s (mem_alias {grown[0]:#x} → {grown[1]:#x}); {ALIAS_HINT}'
                 say(f'derived game profile: {self.derived_mem}' + ('' if self.o.alias_headroom is None else ' (--alias-headroom)'))
+            if grown := stack_headroom(pdir / g.id / 'game.tsv', self.o.stack_headroom): say(f'stack region: mem_stack {grown[0]:#x} → {grown[1]:#x} (+{self.o.stack_headroom} GB, --stack-headroom)')
             self.use_profile_dir(pdir, first=True)
             self.g = game.load(g.id); self.ap = android_profile.AndroidProfile(self.g)
             say(f'derived game profile for {self.pkg_ver} ({disp}): {self.g.dir}')
@@ -462,14 +523,17 @@ class Port:
         <build folder>/profile-mem/ with the bigger guest block, which every tool takes first. patches.py stays in dm/games, where patch_nso.py finds it. extract() removes
         an earlier run's copy before it, so the build folder keeps none without the option"""
         pdir = self.work / 'profile-mem'
-        if not self.o.alias_headroom: return
+        if not self.o.alias_headroom and not self.o.stack_headroom: return
         d = pdir / self.g.id; shutil.copytree(self.g.dir, d, ignore=shutil.ignore_patterns('patches.py', '__pycache__'))
-        grown = alias_headroom(d / 'game.tsv', self.o.alias_headroom)
-        if not grown:
-            nsp.rmtree(pdir); say(f'--alias-headroom {self.o.alias_headroom}: {self.g.get("name", self.g.id)} declares no virtual address memory (sys_resource): its layout stays as it is'); return
+        grown = alias_headroom(d / 'game.tsv', self.o.alias_headroom) if self.o.alias_headroom else None
+        stack = stack_headroom(d / 'game.tsv', self.o.stack_headroom)
+        if self.o.alias_headroom and not grown:
+            say(f'--alias-headroom {self.o.alias_headroom}: {self.g.get("name", self.g.id)} declares no virtual address memory (sys_resource): its layout stays as it is')
+        if not grown and not stack: nsp.rmtree(pdir); return
         self.use_profile_dir(pdir, first=True)
         self.g = game.load(self.g.id); self.ap = android_profile.AndroidProfile(self.g)
-        say(f'alias region: mem_alias {grown[0]:#x} → {grown[1]:#x} (+{self.o.alias_headroom} GB, --alias-headroom): {self.g.dir}')
+        if grown: say(f'alias region: mem_alias {grown[0]:#x} → {grown[1]:#x} (+{self.o.alias_headroom} GB, --alias-headroom): {self.g.dir}')
+        if stack: say(f'stack region: mem_stack {stack[0]:#x} → {stack[1]:#x} (+{self.o.stack_headroom} GB, --stack-headroom): {self.g.dir}')
 
     # ---- NSZ / XCZ: decompressed for the stages that read the game files (porter.dumps) into <build folder>/tmp/dumps/, deleted once extracted ----
     def unpack(self, paths):
@@ -516,21 +580,28 @@ class Port:
         self.gl = gfx == 'gl'
         if self.gl: say(f"{self.app_name} renders with OpenGL ({src['graphics'][1]}): the Android host hands its GL calls to the device's OpenGL ES driver"); return
         if gfx != 'nvn': raise BuildError(f'{self.app_name} renders with {gfx} ({src["graphics"][1]}): the Android host replays NVN or OpenGL ES only so far')
-        # Game Freak's GFPAKs and Trinity packs with Oodle entries: decoded by the game's own decoder on the Android device (device_oodle); PKZ packs still need the Mac host
+        # Game Freak's GFPAKs and Trinity packs with Oodle entries: the game's own decoder, in the Mac host this repository builds when the port runs on a Mac (mac_oodle, no
+        # device needed) and on the Android device otherwise (device_oodle); PKZ packs still need the Mac host, on any machine
         self.oodle_why = src['oodle_packs'][1] if src['oodle_packs'][0] and ('GFPAK' in src['oodle_packs'][1] or 'Trinity' in src['oodle_packs'][1]) else ''
+        # The Mac host runs the game's own arm64 code natively and is built with the Xcode command-line tools, so it is taken only where both can run: an Intel Mac, or a Mac
+        # without the tools (the app ships no toolchain and the Setup tab does not check for one), keeps the device route and its adb requirement, which works there today
+        self.oodle_mac = bool(self.oodle_why) and sys.platform == 'darwin' and nsp.apple_silicon() and bool(shutil.which('xcrun'))
+        if self.oodle_why and sys.platform == 'darwin' and not self.oodle_mac:
+            say('the Mac host cannot be built here (it needs a Mac with Apple silicon and the Xcode command-line tools): the shaders are decoded on the Android device, '
+                'so this port needs adb')
         # Unreal paks (version 11) and IoStore containers: their shader code archives are decoded with the game's own Oodle on the device too (device_ue)
         self.ue_why = src['ue_decode'][1] if src['ue_decode'][0] else ''
         # Legacy Unreal paks with LZ5 blocks (DRAGON QUEST XI S): the files decoded by the game's own LZ5 on the device (device_ue_legacy), for a profile that opts in (ue_legacy_decode device)
         uld = self.g.get('ue_legacy_decode', '')
         if uld not in ('', 'device'): raise BuildError(f'{self.g.id}: ue_legacy_decode must be device or absent: {uld}')
         self.uel_why = src['ue_legacy'][1] if src['ue_legacy'][0] and uld == 'device' else ''
-        uel_cached = self.uel_why and all(self.uel_stamp_ok(v) for v in self.versions)
+        uel_cached = self.uel_why and all(self.uel_stamp_ok(rom, dst) for _, rom, dst in self.uel_roots())
         # Already decoded UE archives need no device: rebuilding an APK's keyboard or host must also work after the player disconnects adb.
         ue_cached = self.ue_why and all((self.dirs[v] / 'ue_shaders/stamp').is_file() and
                                       (self.dirs[v] / 'ue_shaders/stamp').read_text() == nsp.ue_stamp(self.dirs[v]) for v in self.versions)
         self.glslc_why = src['glslc_capture'][1] if src['glslc_capture'][0] else ''
         capture_needed = self.glslc_why and self.glslc_todo()[1]
-        why = self.oodle_why or ('' if ue_cached else self.ue_why) or ('' if uel_cached else self.uel_why) or (self.glslc_why if capture_needed else '')
+        why = ('' if self.oodle_mac else self.oodle_why) or ('' if ue_cached else self.ue_why) or ('' if uel_cached else self.uel_why) or (self.glslc_why if capture_needed else '')
         if why:
             if not self.tools.get('adb'):   # adb is optional for a port that does not install (toolchain.require): this one needs it
                 raise BuildError(f"{self.app_name}'s shaders need preparation ({why}): the port runs the game's own code on the Android "
@@ -564,6 +635,17 @@ class Port:
         import tempfile
         import uuid
         want, todo = self.glslc_todo()
+        # A profile's glslc_capture_route (game.tsv): seconds, DM_KEYS steps and optional DM_KBD text in separate columns, for a game that compiles after interactive setup
+        # (Crash Team Racing Nitro-Fueled compiles its two run-time programs only once its title screen has had a button press). Without one the boot presses no keys;
+        # the run keeps its own save and temporary storage, so whatever the presses choose is thrown away with them
+        secs, keys, keyboard = self.GLSLC_SECS, '', ''
+        route = self.g.get('glslc_capture_route', '')
+        if route:
+            duration, _, steps = route.partition('	')
+            keys, _, keyboard = steps.partition('	')
+            if not duration.isdecimal() or int(duration) < 1 or not keys:
+                raise BuildError(f'{self.g.id}: glslc_capture_route needs seconds, DM_KEYS and optional keyboard text in separate columns')
+            secs = int(duration)
         for v in self.versions:
             if v in todo: continue
             cached = self.dirs[v] / 'glslc_capture'; valid = nsp.glslc_done(cached)
@@ -583,14 +665,18 @@ class Port:
         log.write_text('Android shader capture started; complete device log not retrieved.\n', encoding='utf-8')
         aoc_dir = getattr(self, 'aoc', None)
         if not (aoc_dir and aoc_dir.is_dir()): aoc_dir = None
-        def stage_tree(src_root, dst_root):
+        # A profile's glslc_full_files (game.tsv): RomFS files the boot reads before it compiles its shaders, pushed whole although large.
+        # Crash Team Racing Nitro-Fueled mounts archives/update.pak over the base packs; zero-filled, its newer render passes never load
+        # and the older ones in the base packs crash in CSunOcclusionQueryRenderPass::activate
+        full = set(self.g.words('glslc_full_files', ''))
+        def stage_tree(src_root, dst_root, keep=frozenset()):
             dst_root.mkdir()
             big_files = []
             for src in sorted(src_root.rglob('*')):
                 if not src.is_file(): continue
                 rel = src.relative_to(src_root)
                 size = src.stat().st_size
-                if size > self.GLSLC_SMALL and src.suffix.lower() not in ('.nro', '.nrr'):
+                if size > self.GLSLC_SMALL and src.suffix.lower() not in ('.nro', '.nrr') and rel.as_posix() not in keep:
                     big_files.append((rel.as_posix(), size)); continue
                 dest = dst_root / rel; dest.parent.mkdir(parents=True, exist_ok=True)
                 try: os.link(src, dest)
@@ -603,7 +689,7 @@ class Port:
             adb.push_file(host / 'dmhost', f'{dev}/dmhost')
             adb.push_tree(self.patched, f'{dev}/mods')
             small = staging / 'romfs'
-            big = stage_tree(d / 'RomFS', small)
+            big = stage_tree(d / 'RomFS', small, full)
             if any(small.iterdir()): adb.push_tree(small, f'{dev}/RomFS')
             aoc_small = staging / 'aoc' if aoc_dir else None
             aoc_big = stage_tree(aoc_dir, aoc_small) if aoc_dir else []
@@ -621,9 +707,12 @@ class Port:
             if aoc_dir: env_pairs.append(('AOC_DIR', 'aoc'))
             env_pairs += [('SAVE', 'save'), ('TEMP', 'temp'), ('GLSLC_CAPTURE', 'capture'), ('NVN_SHMAP', 'shader_map.tsv')]
             env = {f'DM_{key}': f'{dev}/{value}' for key, value in env_pairs}
+            if route:   # only a profile's glslc_capture_route presses keys or types text
+                env['DM_KEYS'] = keys
+                if keyboard: env['DM_KBD'] = keyboard
             command = ' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())
             PROG.set(step='capturing run-time shaders')
-            say(f'booting {self.app_name} on the Android device to capture its run-time shaders (up to {self.GLSLC_SECS} seconds)')
+            say(f'booting {self.app_name} on the Android device to capture its run-time shaders (up to {secs} seconds)')
             # Main stops early once the profile's outputs exist. Keep that behavior inside
             # the device-side timeout, which also bounds an adb disconnect or a stuck host.
             complete = ' && '.join(f'[ -s {shlex.quote("capture/" + name)} ]' for name in sorted(want or ())) or 'false'
@@ -633,8 +722,8 @@ class Port:
                            f'while kill -0 "$p" 2>/dev/null; do if {complete}; then sleep 1; exit 0; fi; sleep 0.25; done; wait "$p"')
             # Never retry a guest execution after a transport error.
             try:
-                result = adb.shell(f'cd {dev} && chmod 755 dmhost && {command} timeout -k 5 {self.GLSLC_SECS} sh -c {shlex.quote(wait_script)}; '
-                                   'echo "NX2A_GLSLC_EXIT=$?"', timeout=self.GLSLC_SECS + 30, retries=1)
+                result = adb.shell(f'cd {dev} && chmod 755 dmhost && {command} timeout -k 5 {secs} sh -c {shlex.quote(wait_script)}; '
+                                   'echo "NX2A_GLSLC_EXIT=$?"', timeout=secs + 30, retries=1)
             except BaseException:
                 # A transient transport failure can recover before cleanup; save its diagnostic log without retrying the guest or replacing the original error.
                 try: adb.run('pull', f'{dev}/run.log', str(log), timeout=15, retries=1)
@@ -735,23 +824,31 @@ class Port:
         return {'DM_GFPAK_DECODED': str(dec)}
     # ---- legacy Unreal paks (version 4) with LZ5 blocks, decoded by the game's own LZ5 on the device (DRAGON QUEST XI S; the Mac serves the split through its host, DM_OODLE_SERVE) ----
     UEL_JOB = 1 << 30   # compressed bytes per job: the device holds one job and its output at a time
-    def uel_stamp(self, v):
-        return ''.join(f'{p.relative_to(self.dirs[v] / "RomFS").as_posix()}\t{p.stat().st_size}\n' for p in sorted((self.dirs[v] / 'RomFS').rglob('*.pak')))
-    def uel_stamp_ok(self, v):
-        st = self.dirs[v] / 'ue_legacy/stamp'
-        return st.is_file() and st.read_text(encoding='utf-8') == self.uel_stamp(v)
+    def uel_roots(self):
+        """(label, pak root, output dir) for each tree device_ue_legacy decodes: each version's RomFS into <version dir>/ue_legacy, and the DLC (aoc/<index>/: DRAGON QUEST XI S's
+        PresentItem_0N.pak are LZ5 too) into <id>_build/aoc_ue_legacy, outside aoc/ so the decoded files are neither pushed to the device nor scanned as DLC content (shader_split.py ue_legacy_decoded)"""
+        roots = [(v, self.dirs[v] / 'RomFS', self.dirs[v] / 'ue_legacy') for v in self.versions]
+        aoc = getattr(self, 'aoc', None)
+        if aoc and aoc.is_dir(): roots.append(('DLC', aoc, self.work / 'aoc_ue_legacy'))
+        return roots
+    @staticmethod
+    def uel_stamp(root):
+        return ''.join(f'{p.relative_to(root).as_posix()}\t{p.stat().st_size}\n' for p in sorted(root.rglob('*.pak')))
+    def uel_stamp_ok(self, root, dst):
+        st = dst / 'stamp'
+        return st.is_file() and st.read_text(encoding='utf-8') == self.uel_stamp(root)
     def device_ue_legacy(self):
         """DRAGON QUEST XI S keeps its shaders inline in the cooked packages of four version 4 paks whose files are LZ5 2.0 blocks (13.8 GB, 24 GB decoded), and only the game's own
         LZ5_decompress_safe decodes them. Every LZ5 file goes to the device in grouped jobs (hle_oodle.c ue_group_job, "DMOG": one group per file, its blocks as records) of about UEL_JOB bytes;
         the host decodes each file and sends back only the ones that can hold a shader record (ue_has_shader). They land in <version dir>/ue_legacy/<pak path with / as __>.dec, which
         shader_split.py ue_legacy_decoded reads; an LZ5 file not there holds no shader record"""
         import struct
-        todo = [v for v in self.versions if not self.uel_stamp_ok(v)]
+        todo = [(v, rom, dst) for v, rom, dst in self.uel_roots() if not self.uel_stamp_ok(rom, dst)]
         if not todo: return
         PROG.add(1); PROG.stage('UE legacy decode', step='the LZ5 files of the paks')
         tmp = self.work / 'tmp/uel'; kept_all = files_all = 0
-        for v in todo:
-            rom = self.dirs[v] / 'RomFS'; out = self.dirs[v] / 'ue_legacy.partial'; nsp.rmtree(out); out.mkdir(parents=True)
+        for v, rom, dst in todo:
+            out = dst.with_name(dst.name + '.partial'); nsp.rmtree(out); out.mkdir(parents=True)
             for pp in sorted(rom.rglob('*.pak')):
                 with open(pp, 'rb') as f: ver = uepak.pak_version(f)
                 if ver != 4: continue
@@ -790,8 +887,8 @@ class Port:
                     df.seek(12); df.write(struct.pack('<I', kept))
                 say(f'{v}: {rel}: {len(names):,} LZ5 files decoded on the device, {kept:,} can hold shaders')
                 kept_all += kept; files_all += len(names)
-            (out / 'stamp').write_text(self.uel_stamp(v), encoding='utf-8')
-            nsp.swap_in(out, self.dirs[v] / 'ue_legacy')
+            (out / 'stamp').write_text(self.uel_stamp(rom), encoding='utf-8')
+            nsp.swap_in(out, dst)
         nsp.rmtree(tmp)
         PROG.end(f'{files_all:,} LZ5 files decoded on the device, {kept_all:,} can hold shaders')
 
@@ -811,7 +908,7 @@ class Port:
         adb.push_file(job, f'{self.ODEV}/job.bin'); nsp.rmtree(job)
         # (the device's timeout ends the decoder before adb gives up, so no decoder is left running and holding memory on the device)
         r = adb.shell(f'chmod 755 {self.ODEV}/dmhost; cd {self.ODEV} && rm -f job.bin.out && DM_OODLE_JOB={self.ODEV}/job.bin{" DM_OODLE_JOB_BNSH=1" if bnsh else ""} timeout 3300 ./dmhost mods '
-                      f'> job.log 2>&1; echo "exit $?"; grep -a -e DM_OODLE_JOB -e RED job.log | tail -5', timeout=3600)
+                      f'> job.log 2>&1; echo "exit $?"; grep -a -e DM_OODLE_JOB -e RED -e FATAL -e CRASH job.log | tail -8', timeout=3600)   # FATAL/CRASH: why it ended (#670)
         (self.logs / 'android_oodle_job.log').write_text(r, encoding='utf-8')
         if 'exit 0' not in r: raise BuildError(f"the game's Oodle decoder on the device failed (see {self.logs / 'android_oodle_job.log'})")
         adb.run('pull', f'{self.ODEV}/job.bin.out', str(out), timeout=1800)
@@ -880,6 +977,17 @@ class Port:
         try: adb.shell(f'rm -rf {self.ODEV}', check=False)
         except AdbError as e: say(f'the Oodle decoder left on the device ({e}): {self.ODEV}')
 
+    def mac_oodle(self):
+        """The game's own Oodle decoder in the Mac host (hle_oodle.c DM_OODLE_SERVE over a pipe), so a port on macOS needs no device: the split gives each Oodle entry of a
+        GFPAK / Trinity file to this process while it scans the pack. DM_OODLE_HOST is the host built for this profile; DM_OODLE_MODULES the modules patched for it (not the
+        Android build's patched_<version>: its layout and TLS stubs are the device's, and the Mac host refuses them). Both are built once into the build folder and reused."""
+        hd = self.aw / 'mac-host'; hd.mkdir(parents=True, exist_ok=True)
+        host = nsp.build_mac_host(NXNATIVE, hd / 'dmhost', self.env, self.logs, self.g)
+        mods = self.aw / f'patched_{self.pkg_ver}-mac'   # beside the Android build's patched_<version>: the rewrite's reuse key does not include the target
+        nsp.rewrite(PY, NXNATIVE, self.game / 'ExeFS', mods, self.env, self.logs, self.g)   # no DM_TARGET: the Mac host loads the iOS layout
+        say(f'the game\'s own Oodle decoder runs in the Mac host ({host}): no device is needed for this port')
+        return {'DM_OODLE_HOST': str(host), 'DM_OODLE_MODULES': str(mods)}
+
     # ---- 60 fps (--fps60): the profile's own cap (fps_target: frame-step stubs or hle_fpslock.c's rows), else the community's FPSLocker config of the build ----
     def fps_unlock(self):
         self.fps_env, self.fps_files = [], {}
@@ -946,6 +1054,17 @@ class Port:
             say(f'[RED] --framegen: extraction failed ({e}): frame generation disabled, port continues')
             self.lsfg_env = []; self.lsfg_files = {}
 
+    # ---- the player's mods (--mod): code patches as the rewriter's cuts, RomFS files as a layer over the game's (porter/mods.py) ----
+    def user_mods(self):
+        self.mod_romfs = []
+        if not self.o.mods: return
+        PROG.stage('mods', step=f'{len(self.o.mods)} mod(s)')
+        extra = self.env.get('DM_PATCHES_EXTRA', '')
+        r = mods.prepare(self.o.mods, self.game / 'ExeFS', self.g.words('modules'), self.g.id, self.aw / 'usermods', extra)
+        if r.patches: self.env['DM_PATCHES_EXTRA'] = os.pathsep.join(filter(None, (extra, str(r.patches))))   # after the 60 fps config's (part of the rewrite's reuse key)
+        self.mod_romfs = r.romfs; self.result['mods'] = r.summary
+        PROG.end('; '.join(s.removeprefix('mod ') for s in r.summary))
+
     # ---- rewrite: patch_nso.py for the Android host's thread slots ----
     def rewrite(self):
         self.patched = self.aw / f'patched_{self.pkg_ver}'   # beside, not over, an iOS build's patched_<version>: the rewrite's reuse key does not include the target
@@ -969,7 +1088,7 @@ class Port:
             if getattr(self, 'uel_why', ''): self.device_ue_legacy()   # legacy Unreal paks with LZ5 blocks (ue_legacy_decode device), decoded on the device into <version dir>/ue_legacy
             if getattr(self, "ue_why", ""): self.device_ue()   # Unreal's shader code archives, decoded on the device into <version dir>/ue_shaders before the split reads them
             nsp.split_shaders(PY, NXNATIVE, [self.dirs[v] / 'RomFS' for v in sv], [self.dirs[v] / 'ExeFS/main' for v in sv], pkg, self.env, self.logs, self.g, bool(self.derived or self.provisional),
-                               oodle=self.device_oodle if self.oodle_why else None,   # Oodle-compressed archives: the game's own decoder on the device
+                               oodle=((self.mac_oodle if getattr(self, 'oodle_mac', False) else self.device_oodle) if getattr(self, 'oodle_why', '') else None),   # Oodle-compressed archives: the game's own decoder, in the Mac host on a Mac and on the device otherwise
                                aoc=self.aoc)   # DLC with shaders of its own (Xenoblade Chronicles 3's archives)
         finally: self.device_oodle_end()
         self.dmsv = self.aw / 'shaders.dmsv'; kf = self.aw / 'shaders.dmsv.key'; cap = self.aw / 'captured_shaders'
@@ -987,7 +1106,8 @@ class Port:
         tmp = self.dmsv.with_name('shaders.dmsv.partial'); nsp.rmtree(tmp)
         report = Path(str(tmp) + '.report.json'); nsp.rmtree(report)
         def line(s):
-            if m := re.match(r'(translating|compressing) (\d+) shaders', s): PROG.set(step=f'{m.group(1)} {int(m.group(2)):,} shaders')   # compressing: the bundle's SPIR-V (dmsv.py)
+            if p := shader_progress(s): PROG.set(step=p[0], done=p[1], total=p[2], note=p[3])   # the export's own count: the stage shows how far it has come
+            elif m := re.match(r'(translating|compressing) (\d+) shaders', s): PROG.set(step=f'{m.group(1)} {int(m.group(2)):,} shaders')   # compressing: the bundle's SPIR-V (dmsv.py)
             elif s.startswith('[RED] '): say(s)
         nsp.run([PY, DM / 'android/tools/shader_vk.py', pkg, tmp, '--jobs', str(self.o.jobs), '--dotnet', self.tools['dotnet'], '--xlate', xlate, '--capture', cap, '--report', report],
                 self.logs / 'android_shaders.log', env=self.env, on_line=line)
@@ -1124,10 +1244,11 @@ class Port:
             say(f'RomFS compressed: {npk:,} of {nf:,} files packed, {raw / 2**30:.1f} GB → {out / 2**30:.1f} GB on the device')
             romfs, zenv = self.aw / 'romfs_zstd' / self.pkg_ver, ['DM_ROMFS_ZSTD=1']
         man = datapack.build(dst, profile=self.ap, version=self.pkg_ver, display=self.display, patched=self.patched, romfs=romfs, shaders=self.dmsv,
-                             aoc=self.aoc, sysdata=self.sysdata, language=self.lang, languages=self.languages, package=self.package, env=self.fps_env + font_env + self.lsfg_env + zenv + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else [])
-                             + (['DM_MENU_BUTTON=0'] if self.o.no_menu_button else [])
+                             aoc=self.aoc, sysdata=self.sysdata, romfs_mods=getattr(self, 'mod_romfs', []), language=self.lang, languages=self.languages, package=self.package,
+                             env=self.fps_env + font_env + self.lsfg_env + zenv + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else [])
+                             + (['DM_MENU_BUTTON=0'] if self.o.no_menu_button else []) + ([f'DM_PRESENT_ASPECT={self.o.aspect}'] if self.o.aspect else [])
                              + ([f'DM_VK_DRIVER={driver_lib_name(self.o.vulkan_driver)}'] if self.o.vulkan_driver else []), settings=TOUCH_SETTINGS if self.o.touch else None,
-                             files={**self.fps_files, **self.lsfg_files, **font_files}, profile_h=getattr(self, 'profile_h', None),
+                             files={**self.fps_files, **self.lsfg_files, **font_files, **({'vk_pipelines.seed.bin': self.o.pipelines} if self.o.pipelines else {})}, profile_h=getattr(self, 'profile_h', None),
                              progress=lambda what: PROG.set(step=f'linking {what}'))
         self.data_path = dst; self.result['data'] = str(dst)
         PROG.end(f'{man["files"]:,} files, {man["bytes"] / 2**30:.1f} GB')
